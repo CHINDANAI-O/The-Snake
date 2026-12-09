@@ -34,6 +34,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const W: i32 = 24;
 const H: i32 = 24;
 const MAX_QUEUE: usize = 3;
+/// Tick length while playing: the speed never changes.
+const TICK_MS: u64 = 120;
 
 /// Best score for the lifetime of the server (shared by all players).
 static BEST: AtomicU32 = AtomicU32::new(0);
@@ -131,6 +133,11 @@ const SPECIAL_LIFE_MS: u64 = 7000;
 const SPECIAL_POINTS: u32 = 30;
 const WIDE_MS: u64 = 10000;
 
+/// True if two cells are the same or touch (including diagonally).
+fn near(a: (i32, i32), b: (i32, i32)) -> bool {
+    (a.0 - b.0).abs() <= 1 && (a.1 - b.1).abs() <= 1
+}
+
 struct Obstacle {
     cells: Vec<(i32, i32)>,
     arm_at: u64,    // game clock (ms) when it turns deadly
@@ -220,9 +227,19 @@ impl Game {
         self.obstacles.iter().any(|o| o.cells.contains(&c))
     }
 
+    /// The cells the snake's body covers: itself, or (when wide) everything
+    /// within one cell of any segment, matching the 3-cell-wide drawing.
+    fn covers(&self, c: (i32, i32)) -> bool {
+        if self.is_wide() {
+            self.snake.iter().any(|&s| near(s, c))
+        } else {
+            self.snake.contains(&c)
+        }
+    }
+
     fn is_free(&self, c: (i32, i32)) -> bool {
         Self::in_bounds(c)
-            && !self.snake.contains(&c)
+            && !self.covers(c)
             && c != self.food
             && self.special.as_ref().map_or(true, |s| s.pos != c)
             && !self.obstacle_at(c)
@@ -265,21 +282,12 @@ impl Game {
         along > 0 && along <= 8 && side <= 1
     }
 
+    /// Drops one single-cell obstacle on a random free cell away from the head.
     fn spawn_obstacle(&mut self) {
-        const SHAPES: [&[(i32, i32)]; 6] = [
-            &[(0, 0)],
-            &[(0, 0), (1, 0)],
-            &[(0, 0), (0, 1)],
-            &[(0, 0), (1, 0), (2, 0)],
-            &[(0, 0), (0, 1), (0, 2)],
-            &[(0, 0), (1, 0), (0, 1), (1, 1)],
-        ];
         for _ in 0..40 {
-            let shape = SHAPES[self.rng.below(SHAPES.len() as u64) as usize];
-            let ox = self.rng.below(W as u64) as i32;
-            let oy = self.rng.below(H as u64) as i32;
-            let cells: Vec<(i32, i32)> = shape.iter().map(|&(x, y)| (ox + x, oy + y)).collect();
-            if cells.iter().all(|&c| self.is_free(c) && !self.too_close_to_head(c)) {
+            let c = (self.rng.below(W as u64) as i32, self.rng.below(H as u64) as i32);
+            if self.is_free(c) && !self.too_close_to_head(c) {
+                let cells = vec![c];
                 let life = self.rng.range(OB_LIFE_MS);
                 self.obstacles.push(Obstacle {
                     cells,
@@ -340,31 +348,45 @@ impl Game {
             return self.game_over();
         }
 
-        // A wide snake sweeps three lanes: the head and one cell to each side.
+        // What the snake touches this tick: normally just the new head cell.
+        // A wide snake is 3 cells thick along its whole length (as drawn), so it
+        // touches everything within one cell of the new head or any segment.
         let wide = self.is_wide();
-        let lanes: Vec<(i32, i32)> = if wide {
-            vec![head, (head.0 + dy, head.1 + dx), (head.0 - dy, head.1 - dx)]
-        } else {
-            vec![head]
+        let snake = &self.snake;
+        let touches = |c: &(i32, i32)| {
+            if wide {
+                near(head, *c) || snake.iter().any(|&s| near(s, *c))
+            } else {
+                *c == head
+            }
         };
 
-        // Obstacles: deadly when armed, unless we are wide, which smashes them.
-        let mut i = 0;
-        while i < self.obstacles.len() {
-            let o = &self.obstacles[i];
-            if o.armed(clock) && o.cells.iter().any(|c| lanes.contains(c)) {
-                if !wide {
-                    return self.game_over();
-                }
-                let o = self.obstacles.remove(i);
-                self.smashed.extend(o.cells);
-                self.score += SMASH_POINTS;
-            } else {
-                i += 1;
-            }
-        }
+        let hit: Vec<bool> = self
+            .obstacles
+            .iter()
+            .map(|o| o.armed(clock) && o.cells.iter().any(&touches))
+            .collect();
+        let eating = touches(&self.food);
+        let got_special = self.special.as_ref().map_or(false, |s| touches(&s.pos));
 
-        let eating = lanes.contains(&self.food);
+        // Obstacles: deadly when armed, unless we are wide, which smashes them.
+        if hit.contains(&true) {
+            if !wide {
+                return self.game_over();
+            }
+            let n = hit.iter().filter(|&&h| h).count() as u32;
+            let mut hit = hit.into_iter();
+            let mut smashed = Vec::new();
+            self.obstacles.retain(|o| {
+                let h = hit.next().unwrap_or(false);
+                if h {
+                    smashed.extend_from_slice(&o.cells);
+                }
+                !h
+            });
+            self.score += SMASH_POINTS * n;
+            self.smashed = smashed;
+        }
         // The tail moves away this tick unless we are growing.
         let body = if eating { self.snake.len() } else { self.snake.len() - 1 };
         if self.snake.iter().take(body).any(|&c| c == head) {
@@ -373,7 +395,7 @@ impl Game {
 
         self.snake.push_front(head);
 
-        if self.special.as_ref().map_or(false, |s| lanes.contains(&s.pos)) {
+        if got_special {
             self.special = None;
             self.score += SPECIAL_POINTS;
             self.wide_until = clock + WIDE_MS;
@@ -407,10 +429,10 @@ impl Game {
         }
     }
 
-    /// Tick length in ms: speeds up as the score grows.
+    /// Tick length in ms: one steady speed for the whole game.
     fn interval_ms(&self) -> u64 {
         if self.state == State::Playing {
-            (120u64).saturating_sub(self.score as u64 / 10 * 2).max(60)
+            TICK_MS
         } else {
             100
         }
@@ -975,6 +997,18 @@ const PAGE: &str = r##"<!DOCTYPE html>
   .btn:hover{transform:translateY(-2px);box-shadow:0 14px 36px rgba(168,85,247,.6),inset 0 1px 0 rgba(255,255,255,.25)}
   .btn:active{transform:translateY(0)}
   .hint{margin-top:16px;font-size:12px;color:var(--muted)}
+  .name{display:block;margin:0 auto 18px;max-width:260px;text-align:left}
+  .name span{display:block;font-size:11px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);margin:0 0 6px 2px}
+  .name input{width:100%;font:inherit;font-size:17px;font-weight:700;color:var(--text);padding:10px 14px;border-radius:12px;outline:none;
+    background:rgba(255,255,255,.05);border:1px solid rgba(168,85,247,.45);-webkit-user-select:text;user-select:text;transition:border-color .2s,box-shadow .2s}
+  .name input::placeholder{color:rgba(167,139,250,.55);font-weight:500}
+  .name input:focus{border-color:#c084fc;box-shadow:0 0 0 3px rgba(168,85,247,.25)}
+  .name.need input{animation:need .4s ease;border-color:#fb7185}
+  @keyframes need{25%{transform:translateX(-6px)}50%{transform:translateX(6px)}75%{transform:translateX(-3px)}}
+  .btn:disabled{opacity:.45;cursor:not-allowed;transform:none;box-shadow:none}
+  .who{margin-top:6px;font-size:16px;font-weight:800;color:#e9d5ff;word-break:break-all}
+  .link{appearance:none;border:0;background:none;color:var(--muted);font:inherit;font-size:13px;margin-top:14px;cursor:pointer;text-decoration:underline;text-underline-offset:3px}
+  .link:hover{color:var(--text)}
   kbd{display:inline-block;min-width:24px;padding:2px 7px;margin:0 2px;border-radius:6px;font:700 12px/1.4 ui-monospace,Consolas,monospace;
     color:var(--text);background:rgba(255,255,255,.06);border:1px solid rgba(168,85,247,.35);box-shadow:0 2px 0 rgba(168,85,247,.25)}
   footer{font-size:12px;color:var(--muted);opacity:.75}
@@ -1016,6 +1050,8 @@ const PAGE: &str = r##"<!DOCTYPE html>
     .card p{font-size:13px;margin:8px 0 14px}
     .legend{font-size:11.5px;gap:6px;margin-bottom:14px}
     .btn{padding:10px 22px;font-size:14px}
+    .name{margin-bottom:12px}
+    .name input{font-size:16px;padding:8px 12px}
     .power{top:14px}
     .toast{font-size:19px}
   }
@@ -1092,7 +1128,8 @@ const PAGE: &str = r##"<!DOCTYPE html>
       lgFood: 'Food: +10 and grow longer',
       lgSpecial: 'Power food: +30, grow 3 cells wide for 10 s',
       lgBlock: 'From 200 points obstacles appear and vanish. Hitting one is fatal, unless you are wide: then it breaks (+20)',
-      wide: 'WIDE', obstacles: '⚠ OBSTACLES INCOMING', wideToast: 'WIDE MODE!', smash: '+20'
+      wide: 'WIDE', obstacles: '⚠ OBSTACLES INCOMING', wideToast: 'WIDE MODE!', smash: '+20',
+      nameLabel: 'Name your snake', namePh: 'Type a name to play', changeName: '✎ Change name'
     },
     ja: {
       score: 'スコア', best: 'ベスト',
@@ -1111,12 +1148,20 @@ const PAGE: &str = r##"<!DOCTYPE html>
       lgFood: 'エサ：+10、体が長くなる',
       lgSpecial: 'パワーフード：+30、10 秒間 体の幅が 3 マスに',
       lgBlock: '200 点から障害物が出たり消えたりする。ぶつかるとアウト。ただし幅が広い間は壊せる（+20）',
-      wide: 'ワイド', obstacles: '⚠ 障害物出現！', wideToast: 'ワイドモード！', smash: '+20'
+      wide: 'ワイド', obstacles: '⚠ 障害物出現！', wideToast: 'ワイドモード！', smash: '+20',
+      nameLabel: 'ヘビに名前をつけよう', namePh: '名前を入れるとプレイできます', changeName: '✎ 名前を変更'
     }
   };
   let lang = 'en';
   try { lang = localStorage.getItem('snake-lang') === 'ja' ? 'ja' : 'en'; } catch (e) {}
   const T = (k) => I18N[lang][k];
+
+  // ── snake name (required before playing) ──
+  const NAME_MAX = 16;
+  const cleanName = (v) => Array.from((v || '').replace(/\s+/g, ' ').trim()).slice(0, NAME_MAX).join('');
+  let playerName = '';
+  try { playerName = cleanName(localStorage.getItem('snake-name')); } catch (e) {}
+  const esc = (v) => v.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
   function applyLang() {
     document.documentElement.lang = lang;
@@ -1154,15 +1199,22 @@ const PAGE: &str = r##"<!DOCTYPE html>
         '<div><i class="ico hex food"></i>' + T('lgFood') + '</div>' +
         '<div><i class="ico hex special"></i>' + T('lgSpecial') + '</div>' +
         '<div><i class="ico block"></i>' + T('lgBlock') + '</div></div>' +
+        nameField() +
         '<button class="btn" id="go">' + T('start') + '</button>' +
         '<div class="hint">' + T(TOUCH ? 'pressStartTouch' : 'pressStart') + '</div>';
+    } else if (kind === 'rename') {
+      card.innerHTML = '<h1>THE SNAKE</h1><div style="height:18px"></div>' + nameField() +
+        '<button class="btn" id="go">' + T('restart') + '</button>';
     } else if (kind === 'over') {
       const record = score > 0 && score >= best;
-      card.innerHTML = '<h1>' + T('gameOver') + '</h1><div class="big">' + score + '</div>' +
+      card.innerHTML = '<h1>' + T('gameOver') + '</h1>' +
+        (playerName ? '<div class="who">🐍 ' + esc(playerName) + '</div>' : '') +
+        '<div class="big">' + score + '</div>' +
         (record ? '<div class="badge">' + T('newBest') + '</div>' : '') +
         '<p>' + T('bestScore') + best + '</p>' +
         '<button class="btn" id="go">' + T('restart') + '</button>' +
-        (TOUCH ? '' : '<div class="hint">' + T('orPress') + '</div>');
+        (TOUCH ? '' : '<div class="hint">' + T('orPress') + '</div>') +
+        '<div><button class="link" id="rename">' + T('changeName') + '</button></div>';
     } else if (kind === 'connecting') {
       card.innerHTML = WEB
         ? '<h1>' + T('loading') + '</h1><p>' + T('loadingText') + '</p>'
@@ -1172,7 +1224,44 @@ const PAGE: &str = r##"<!DOCTYPE html>
     }
     const go = document.getElementById('go');
     if (go) go.onclick = () => { send('S'); go.blur(); };
+    const rn = document.getElementById('rename');
+    if (rn) rn.onclick = () => { showOverlay('rename'); focusName(true); };
+    const inp = document.getElementById('nm');
+    if (inp) {
+      if (go) go.disabled = !playerName;
+      inp.oninput = () => {
+        playerName = cleanName(inp.value);
+        try { localStorage.setItem('snake-name', playerName); } catch (e) {}
+        if (go) go.disabled = !playerName;
+        inp.parentNode.classList.remove('need');
+      };
+      inp.onblur = () => { inp.value = playerName; };
+      // Typing a name must not steer the snake: keep keys inside the field.
+      inp.onkeydown = (e) => {
+        e.stopPropagation();
+        if (e.key === 'Enter') { e.preventDefault(); inp.blur(); send('S'); }
+      };
+      if (!playerName && !TOUCH) setTimeout(() => inp.focus(), 50);
+    }
     overlay.classList.remove('hidden');
+  }
+
+  function nameField() {
+    return '<label class="name"><span>' + T('nameLabel') + '</span>' +
+      '<input id="nm" maxlength="' + NAME_MAX + '" autocomplete="off" spellcheck="false" enterkeyhint="go" placeholder="' +
+      esc(T('namePh')) + '" value="' + esc(playerName) + '"></label>';
+  }
+
+  // Points at the name field (shakes it if the name is missing).
+  function focusName(select) {
+    const inp = document.getElementById('nm');
+    if (!inp) return;
+    inp.focus();
+    if (select) inp.select();
+    if (!playerName) {
+      const box = inp.parentNode;
+      box.classList.remove('need'); void box.offsetWidth; box.classList.add('need');
+    }
   }
   function hideOverlay() { overlay.classList.add('hidden'); }
 
@@ -1181,7 +1270,15 @@ const PAGE: &str = r##"<!DOCTYPE html>
   // ── network ──
   // Two engines, same Rust game: WebAssembly in this page (static hosting), or a local Rust server.
   let sendImpl = (m) => { if (ws && ws.readyState === 1) ws.send(m); };
-  function send(m) { sendImpl(m); }
+  // Starting (from the menu or game over) needs a name first.
+  function send(m) {
+    if (st !== 'play' && !playerName) {
+      if (overlayKind === 'over') showOverlay('rename');
+      focusName();
+      return;
+    }
+    sendImpl(m);
+  }
 
   function startWasm() {
     const bytes = Uint8Array.from(atob(window.SNAKE_WASM), c => c.charCodeAt(0));
@@ -1320,6 +1417,7 @@ const PAGE: &str = r##"<!DOCTYPE html>
 
   // ── rendering ──
   const HEAD = [233, 213, 255], MID = [168, 85, 247], TAIL = [76, 29, 149];
+  const WIDE_WF = 3 / .78;   // body line .78 cell thick × this = 3 cells
   function mix(a, b, t) { return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]; }
   function segColor(i, n) {
     const t = n <= 1 ? 0 : i / (n - 1);
@@ -1333,10 +1431,10 @@ const PAGE: &str = r##"<!DOCTYPE html>
     const d = DV[nd], h = cur[0], nh = [h[0] + d[0], h[1] + d[1]];
     if (nh[0] < 0 || nh[1] < 0 || nh[0] >= N || nh[1] >= M) return null;
     const wide = wideMs > tick;
-    const lanes = wide ? [nh, [nh[0] + d[1], nh[1] + d[0]], [nh[0] - d[1], nh[1] - d[0]]] : [nh];
-    const hit = (c) => lanes.some(l => l[0] === c[0] && l[1] === c[1]);
+    const near = (a, c) => Math.abs(a[0] - c[0]) <= 1 && Math.abs(a[1] - c[1]) <= 1;
+    const touches = (c) => wide ? near(nh, c) || cur.some(s => near(s, c)) : nh[0] === c[0] && nh[1] === c[1];
     if (!wide && obstacles.some(o => o[2] === 1 && o[3] > tick && o[0] === nh[0] && o[1] === nh[1])) return null;
-    const eat = food && hit(food);
+    const eat = food && touches(food);
     const body = eat ? cur : cur.slice(0, -1);
     if (body.some(c => c[0] === nh[0] && c[1] === nh[1])) return null;
     return [nh].concat(body);
@@ -1477,11 +1575,13 @@ const PAGE: &str = r##"<!DOCTYPE html>
   function drawSnake(dt) {
     if (!cur) return;
     const pts = points(dt), n = pts.length, dead = st === 'over';
-    // Width: eases between 1 (normal) and ~3 cells (wide power-up).
+    // Width: eases between 1 (normal) and 3 cells (wide power-up). When wide the
+    // body is a full 3 cells thick head to tail: exactly what the game counts as touching.
     const wideLeft = wideMs - (performance.now() - msgAt);
-    const target = st === 'play' && wideLeft > 0 ? 3.4 : 1;
+    const target = st === 'play' && wideLeft > 0 ? WIDE_WF : 1;
     wf += (target - wf) * (1 - Math.exp(-dt / 110));
     const wideGlow = wf > 1.2;
+    const taper = Math.max(0, 1 - (wf - 1) / (WIDE_WF - 1));
     ctx.save();
     ctx.lineCap = 'round'; ctx.lineJoin = 'round';
     ctx.shadowColor = dead ? 'rgba(244,63,94,.7)' : wideGlow ? 'rgba(34,211,238,.75)' : 'rgba(168,85,247,.85)';
@@ -1489,12 +1589,12 @@ const PAGE: &str = r##"<!DOCTYPE html>
     for (let i = n - 1; i >= 0; i--) {
       const a = pts[i], b = pts[i + 1] || pts[i];
       ctx.strokeStyle = segColor(i, n);
-      ctx.lineWidth = cell * (.78 - .18 * (i / Math.max(1, n - 1))) * wf;
+      ctx.lineWidth = cell * (.78 - .18 * taper * (i / Math.max(1, n - 1))) * wf;
       ctx.beginPath(); ctx.moveTo(b[0], b[1]); ctx.lineTo(a[0], a[1]); ctx.stroke();
     }
     // head
     const [hx, hy] = pts[0];
-    const hr = cell * (.46 + (wf - 1) * .38), hs = hr / (cell * .46);
+    const hr = cell * (.46 + (wf - 1) * (1.5 - .46) / (WIDE_WF - 1)), hs = hr / (cell * .46);
     const g = ctx.createRadialGradient(hx - hr * .3, hy - hr * .3, 1, hx, hy, hr * 1.08);
     g.addColorStop(0, '#faf5ff'); g.addColorStop(1, dead ? '#fb7185' : '#c084fc');
     ctx.fillStyle = g; ctx.shadowBlur = cell * Math.min(wf, 2);
@@ -1522,6 +1622,20 @@ const PAGE: &str = r##"<!DOCTYPE html>
         ctx.fillStyle = '#fff';
         ctx.beginPath(); ctx.arc(ex + (D[0] - 1) * cell * .03 * hs, ey + (D[1] - 1) * cell * .03 * hs, cell * .04 * hs, 0, Math.PI * 2); ctx.fill();
       }
+    }
+    // name tag, floating above the head
+    if (playerName) {
+      const fs = Math.max(10, Math.round(cell * .5));
+      ctx.save();
+      ctx.font = '700 ' + fs + 'px system-ui,sans-serif';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+      const ty = Math.max(fs + 2, hy - hr - cell * .2);
+      const tx = Math.min(cell * N - 4, Math.max(4, hx));
+      ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(10,5,20,.85)'; ctx.lineJoin = 'round';
+      ctx.strokeText(playerName, tx, ty);
+      ctx.fillStyle = dead ? '#fecdd3' : wideGlow ? '#cffafe' : '#f3e8ff';
+      ctx.fillText(playerName, tx, ty);
+      ctx.restore();
     }
   }
 
@@ -1675,11 +1789,11 @@ mod tests {
         assert!(g.is_wide());
         assert_eq!(g.score, SPECIAL_POINTS);
         // An armed obstacle in a side lane (one row below the head's path) gets smashed.
-        put_obstacle(&mut g, vec![(11, 13), (12, 13)], true);
+        put_obstacle(&mut g, vec![(12, 13)], true);
         g.step();
         assert_eq!(g.state, State::Playing);
         assert!(g.obstacles.is_empty());
-        assert_eq!(g.smashed.len(), 2);
+        assert_eq!(g.smashed, vec![(12, 13)]);
         assert_eq!(g.score, SPECIAL_POINTS + SMASH_POINTS);
     }
 
@@ -1711,6 +1825,60 @@ mod tests {
         for &(x, y) in &g.obstacles[0].cells {
             assert!((x - hx).abs() + (y - hy).abs() > 4);
             assert!(!g.snake.contains(&(x, y)) && (x, y) != g.food);
+        }
+    }
+
+    #[test]
+    fn speed_never_changes() {
+        let mut g = fixture();
+        assert_eq!(g.interval_ms(), TICK_MS);
+        g.score = 5000;
+        assert_eq!(g.interval_ms(), TICK_MS);
+        let (hx, hy) = g.snake[0];
+        g.food = (hx + 1, hy);
+        g.step();
+        assert_eq!(g.score, 5010);
+        assert_eq!(g.interval_ms(), TICK_MS);
+    }
+
+    #[test]
+    fn obstacles_are_single_cells() {
+        let mut g = fixture();
+        g.score = OBSTACLE_SCORE;
+        for _ in 0..200 {
+            g.spawn_obstacle();
+        }
+        assert!(!g.obstacles.is_empty());
+        assert!(g.obstacles.iter().all(|o| o.cells.len() == 1));
+    }
+
+    #[test]
+    fn wide_body_eats_and_smashes_along_its_length() {
+        // Snake: head (9,12), body (8,12), (7,12), moving right.
+        let mut g = fixture();
+        g.wide_until = g.clock + 60_000;
+        // Food beside the tail end of the body (not near the head) is eaten.
+        g.food = (7, 13);
+        g.step();
+        assert_eq!(g.score, 10);
+        assert_eq!(g.snake.len(), 4);
+        // An armed obstacle beside the body is smashed, not ignored.
+        g.food = (0, 0);
+        put_obstacle(&mut g, vec![(8, 11)], true);
+        g.step();
+        assert_eq!(g.state, State::Playing);
+        assert!(g.obstacles.is_empty());
+        assert_eq!(g.smashed, vec![(8, 11)]);
+        assert_eq!(g.score, 10 + SMASH_POINTS);
+    }
+
+    #[test]
+    fn nothing_spawns_under_the_wide_body() {
+        let mut g = fixture();
+        g.wide_until = u64::MAX;
+        for _ in 0..300 {
+            assert!(g.spawn_food());
+            assert!(g.snake.iter().all(|&s| !near(s, g.food)));
         }
     }
 
