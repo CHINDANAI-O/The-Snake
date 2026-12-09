@@ -1,0 +1,4 @@
+# build outputs (index.html is kept: it is the published game)
+*.exe
+*.pdb
+*.wasm
